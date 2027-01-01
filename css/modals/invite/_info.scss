@@ -1,7 +1,7 @@
 .info-dialog {
     cursor: default;
     display: flex;
-    font-size: 14px;
+    font-size: 0.875rem;
 
     .info-dialog-column {
         margin-right: 10px;
@@ -30,19 +30,12 @@
         overflow: hidden;
         text-overflow: ellipsis;
         white-space: nowrap;
+        margin-right: 5px;
     }
 
     .info-password-none,
     .info-password-remote {
-        opacity: 0.5;
-    }
-
-    .info-password-input {
-        width: 100%;
-        background-color: transparent;
-        border: none;
-        color: inherit;
-        padding-left: 0;
+        color: #fff;
     }
 
     .info-password-local {
@@ -50,18 +43,26 @@
     }
 }
 
+.dial-in-number {
+    display: flex;
+    justify-content: space-between;
+    padding-right: 8px;
+}
+
 .dial-in-numbers-list {
+    max-width: 334px;
+    width: 100%;
     margin-top: 20px;
-    font-size: 12px;
-    line-height: 24px;
+    font-size: 0.75rem;
+    line-height: 1.5rem;
     border-collapse: collapse;
+
+    * {
+        user-select: text;
+    }
 
     thead {
         text-align: left;
-    }
-
-    tr {
-        border-bottom: 1px solid #d1dbe8;
     }
 
     .flag-cell {
@@ -92,6 +93,7 @@
         font-weight: bold;
         list-style: none;
         vertical-align: top;
+        text-align: right;
     }
 
     li.toll-free:empty:before {
@@ -105,7 +107,7 @@
     box-sizing: border-box;
     display: flex;
     flex-direction: column;
-    font-size: 12px;
+    font-size: 0.75rem;
     max-height: 100%;
     overflow: auto;
     padding: 15pt;
@@ -118,11 +120,6 @@
         text-align: center;
         min-width: 200px;
         margin-top: 40px;
-    }
-
-    .dial-in-conference-name,
-    .dial-in-conference-pin {
-        font-size: 18px;
     }
 
     .dial-in-conference-description {

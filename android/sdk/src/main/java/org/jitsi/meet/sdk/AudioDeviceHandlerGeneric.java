@@ -46,15 +46,47 @@ class AudioDeviceHandlerGeneric implements
     private AudioModeModule module;
 
     /**
+     * Constant defining a Hearing Aid. Only available on API level >= 28.
+     * The value of: AudioDeviceInfo.TYPE_HEARING_AID
+     */
+    private static final int TYPE_HEARING_AID = 23;
+
+    /**
      * Constant defining a USB headset. Only available on API level >= 26.
      * The value of: AudioDeviceInfo.TYPE_USB_HEADSET
      */
     private static final int TYPE_USB_HEADSET = 22;
 
     /**
+     * Constant defining a Bluetooth LE Audio headset. Only available on API level >= 31.
+     * The value of: AudioDeviceInfo.TYPE_BLE_HEADSET
+     */
+    private static final int TYPE_BLE_HEADSET = 26;
+
+    /**
      * Indicator that we have lost audio focus.
      */
     private boolean audioFocusLost = false;
+
+    /**
+     * Last audio mode we requested; used to detect the system resetting it mid-call.
+     */
+    private int lastRequestedMode = AudioModeModule.DEFAULT;
+
+    /**
+     * Re-asserts the audio mode when the system resets it mid-call (API >= 31).
+     */
+    private AudioManager.OnModeChangedListener modeChangedListener;
+
+    /**
+     * Whether we asked the system to route communication audio to a Bluetooth LE Audio headset.
+     * Such a headset has no SCO link: it is selected with
+     * {@link AudioManager#setCommunicationDevice(AudioDeviceInfo)} (API >= 31) and stays selected
+     * until that request is cleared. Only accessed from {@link #requestBleHeadset()} and
+     * {@link #releaseBleHeadset()}, which are synchronized because {@link #stop()} can run outside
+     * the audio thread.
+     */
+    private boolean bleHeadsetRequested = false;
 
     /**
      * {@link AudioManager} instance used to interact with the Android audio
@@ -77,14 +109,23 @@ class AudioDeviceHandlerGeneric implements
                     case AudioDeviceInfo.TYPE_BLUETOOTH_SCO:
                         devices.add(AudioModeModule.DEVICE_BLUETOOTH);
                         break;
+                    case TYPE_BLE_HEADSET:
+                        // Only the output can be selected as the communication device; the
+                        // input of the same headset is added and removed separately.
+                        if (info.isSink()) {
+                            devices.add(AudioModeModule.DEVICE_BLUETOOTH);
+                        }
+                        break;
                     case AudioDeviceInfo.TYPE_BUILTIN_EARPIECE:
                         devices.add(AudioModeModule.DEVICE_EARPIECE);
                         break;
                     case AudioDeviceInfo.TYPE_BUILTIN_SPEAKER:
+                    case AudioDeviceInfo.TYPE_HDMI:
                         devices.add(AudioModeModule.DEVICE_SPEAKER);
                         break;
                     case AudioDeviceInfo.TYPE_WIRED_HEADPHONES:
                     case AudioDeviceInfo.TYPE_WIRED_HEADSET:
+                    case TYPE_HEARING_AID:
                     case TYPE_USB_HEADSET:
                         devices.add(AudioModeModule.DEVICE_HEADPHONES);
                         break;
@@ -169,11 +210,65 @@ class AudioDeviceHandlerGeneric implements
      */
     private void setBluetoothAudioRoute(boolean enabled) {
         if (enabled) {
+            if (requestBleHeadset()) {
+                return;
+            }
             audioManager.startBluetoothSco();
             audioManager.setBluetoothScoOn(true);
         } else {
             audioManager.setBluetoothScoOn(false);
             audioManager.stopBluetoothSco();
+        }
+    }
+
+    /**
+     * Routes communication audio to the connected Bluetooth LE Audio headset, if there is one.
+     *
+     * @return true if an LE Audio headset was selected, false if the SCO path should be used.
+     */
+    private synchronized boolean requestBleHeadset() {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.S) {
+            return false;
+        }
+
+        for (AudioDeviceInfo info: audioManager.getAvailableCommunicationDevices()) {
+            if (info.getType() == TYPE_BLE_HEADSET) {
+                if (audioManager.setCommunicationDevice(info)) {
+                    bleHeadsetRequested = true;
+                    JitsiMeetLogger.i(TAG + " LE Audio headset selected");
+
+                    return true;
+                }
+
+                JitsiMeetLogger.w(TAG + " LE Audio headset could not be selected");
+            }
+        }
+
+        JitsiMeetLogger.i(TAG + " No LE Audio headset available, using SCO");
+
+        return false;
+    }
+
+    /**
+     * Gives up the LE Audio headset selected by {@link #requestBleHeadset()}. The system keeps one
+     * communication device request per application, shared with the host application, so the
+     * request is cleared only while an LE Audio headset is still the communication device: a
+     * device selected by the host afterwards is left alone.
+     *
+     * The system reports the communication device of the application that owns the audio mode, so
+     * this has to run while the mode is still ours.
+     */
+    private synchronized void releaseBleHeadset() {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.S || !bleHeadsetRequested) {
+            return;
+        }
+
+        bleHeadsetRequested = false;
+
+        AudioDeviceInfo current = audioManager.getCommunicationDevice();
+
+        if (current != null && current.getType() == TYPE_BLE_HEADSET) {
+            audioManager.clearCommunicationDevice();
         }
     }
 
@@ -186,6 +281,17 @@ class AudioDeviceHandlerGeneric implements
         // Setup runtime device change detection.
         audioManager.registerAudioDeviceCallback(audioDeviceCallback, null);
 
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+            modeChangedListener = newMode -> {
+                if (lastRequestedMode != AudioModeModule.DEFAULT
+                        && newMode != AudioManager.MODE_IN_COMMUNICATION) {
+                    JitsiMeetLogger.w(TAG + " Re-asserting audio mode after mid-call reset");
+                    module.resetAudioRoute();
+                }
+            };
+            audioManager.addOnModeChangedListener(module::runInAudioThread, modeChangedListener);
+        }
+
         // Do an initial detection.
         onAudioDeviceChange();
     }
@@ -193,21 +299,41 @@ class AudioDeviceHandlerGeneric implements
     @Override
     public void stop() {
         audioManager.unregisterAudioDeviceCallback(audioDeviceCallback);
+
+        if (modeChangedListener != null) {
+            audioManager.removeOnModeChangedListener(modeChangedListener);
+            modeChangedListener = null;
+        }
+
+        // The next handler would not know about the request and could not clear it.
+        releaseBleHeadset();
     }
 
     @Override
     public void setAudioRoute(String device) {
+        boolean bluetooth = device.equals(AudioModeModule.DEVICE_BLUETOOTH);
+
+        // Before the speaker is turned on: on API >= 31 the speaker is a communication device
+        // request too, and clearing afterwards would cancel it.
+        if (!bluetooth) {
+            releaseBleHeadset();
+        }
+
         // Turn speaker on / off
         audioManager.setSpeakerphoneOn(device.equals(AudioModeModule.DEVICE_SPEAKER));
 
         // Turn bluetooth on / off
-        setBluetoothAudioRoute(device.equals(AudioModeModule.DEVICE_BLUETOOTH));
+        setBluetoothAudioRoute(bluetooth);
     }
 
     @Override
     public boolean setMode(int mode) {
+        lastRequestedMode = mode;
+
         if (mode == AudioModeModule.DEFAULT) {
             audioFocusLost = false;
+            // Before the mode is given up, see releaseBleHeadset().
+            releaseBleHeadset();
             audioManager.setMode(AudioManager.MODE_NORMAL);
             audioManager.abandonAudioFocus(this);
             audioManager.setSpeakerphoneOn(false);
@@ -219,22 +345,17 @@ class AudioDeviceHandlerGeneric implements
         audioManager.setMode(AudioManager.MODE_IN_COMMUNICATION);
         audioManager.setMicrophoneMute(false);
 
-        int gotFocus;
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-            gotFocus = audioManager.requestAudioFocus(new AudioFocusRequest.Builder(AudioManager.AUDIOFOCUS_GAIN)
-                .setAudioAttributes(
-                    new AudioAttributes.Builder()
-                        .setUsage(AudioAttributes.USAGE_VOICE_COMMUNICATION)
-                        .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
-                        .build()
-                )
-                .setAcceptsDelayedFocusGain(true)
-                .setOnAudioFocusChangeListener(this)
-                .build()
-            );
-        } else {
-            gotFocus = audioManager.requestAudioFocus(this, AudioManager.STREAM_VOICE_CALL, AudioManager.AUDIOFOCUS_GAIN);
-        }
+        int gotFocus = audioManager.requestAudioFocus(new AudioFocusRequest.Builder(AudioManager.AUDIOFOCUS_GAIN)
+            .setAudioAttributes(
+                new AudioAttributes.Builder()
+                    .setUsage(AudioAttributes.USAGE_VOICE_COMMUNICATION)
+                    .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
+                    .build()
+            )
+            .setAcceptsDelayedFocusGain(true)
+            .setOnAudioFocusChangeListener(this)
+            .build()
+        );
 
         if (gotFocus == AudioManager.AUDIOFOCUS_REQUEST_FAILED) {
             JitsiMeetLogger.w(TAG + " Audio focus request failed");

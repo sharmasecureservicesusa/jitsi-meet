@@ -16,13 +16,16 @@
 package org.jitsi.meet.sdk;
 
 import android.app.Activity;
+import android.app.Application;
 import android.content.Context;
 import android.content.SharedPreferences;
 import android.os.Bundle;
 
-import com.facebook.react.ReactInstanceManager;
+import com.facebook.react.ReactHost;
+import com.oney.WebRTCModule.videoEffects.ProcessorProvider;
+import com.oney.WebRTCModule.videoEffects.VideoFrameProcessorFactoryInterface;
 
-import org.devio.rn.splashscreen.SplashScreen;
+import com.splashview.SplashView;
 import org.jitsi.meet.sdk.log.JitsiMeetLogger;
 
 public class JitsiMeet {
@@ -71,12 +74,31 @@ public class JitsiMeet {
      * Used in development mode. It displays the React Native development menu.
      */
     public static void showDevOptions() {
-        ReactInstanceManager reactInstanceManager
-            = ReactInstanceManagerHolder.getReactInstanceManager();
+        ReactHost reactHost = ReactHostHolder.getReactHost();
 
-        if (reactInstanceManager != null) {
-            reactInstanceManager.showDevOptionsDialog();
+        if (reactHost != null && reactHost.getDevSupportManager() != null) {
+            reactHost.getDevSupportManager().showDevOptionsDialog();
         }
+    }
+
+    /**
+     * Starts the React Native runtime if it's not already running. Optional
+     * warm-up after {@link #destroyReactNative()}; joining a conference also
+     * restarts it on demand.
+     *
+     * @param context - Any {@link Context}; its application context is used.
+     */
+    public static void instantiateReactNative(Context context) {
+        ReactHostHolder.initReactHost((Application) context.getApplicationContext());
+    }
+
+    /**
+     * Destroys the React Native runtime, freeing its resources. Teardown is
+     * asynchronous. Every {@link JitsiMeetView} must be disposed first; the
+     * next {@link JitsiMeetView} join() re-creates the runtime.
+     */
+    public static void destroyReactNative() {
+        ReactHostHolder.destroyReactHost();
     }
 
     public static boolean isCrashReportingDisabled(Context context) {
@@ -92,9 +114,38 @@ public class JitsiMeet {
      */
     public static void showSplashScreen(Activity activity) {
         try {
-            SplashScreen.show(activity);
+            SplashView.INSTANCE.showSplashView(activity);
         } catch (Exception e) {
             JitsiMeetLogger.e(e, "Failed to show splash screen");
+        }
+    }
+
+    /**
+     * Registers a video frame processor under a name. Set the {@code nativeVideoEffect} config to
+     * that name (config override at join, or {@code BroadcastIntentHelper.buildOverwriteConfigIntent}
+     * during the meeting) to apply it to the local front camera track; {@code virtualBackground.disabled}
+     * turns it off. Set {@code nativeVideoEffect} to an empty string to stop the effect.
+     *
+     * Register before you join: the SDK looks up the name only when the track, the camera or the
+     * effect changes, and react-native-webrtc reads the registry with no lock.
+     *
+     * {@code process()} must return a frame it owns ({@code retain()} the input to pass it through)
+     * or {@code null} to send the original camera frame, which also drops the output of earlier
+     * processors in a chain. {@code factory.build()} runs each time the effect is applied. Free each
+     * processor's resources in {@code release()}: it runs once after the last {@code process()}, on the
+     * capture thread, when the effect changes or the track is disposed. A shared processor gets
+     * {@code release()} each time. {@code process()} can still run shortly after {@code CONFERENCE_TERMINATED}.
+     */
+    public static void registerVideoFrameProcessor(String name, VideoFrameProcessorFactoryInterface factory) {
+        ProcessorProvider.addProcessor(name, factory);
+    }
+
+    public static void unregisterVideoFrameProcessor(String name) {
+        try {
+            ProcessorProvider.removeProcessor(name);
+        } catch (RuntimeException e) {
+            // ProcessorProvider throws for a name that is not registered.
+            JitsiMeetLogger.w(e, "No video frame processor registered as " + name);
         }
     }
 }

@@ -1,44 +1,14 @@
-/* global $, APP, interfaceConfig */
+/* global APP, interfaceConfig */
 
-import { getSharedDocumentUrl, setDocumentEditingState } from '../../../react/features/etherpad';
+import $ from 'jquery';
+
+import { setDocumentEditingState } from '../../../react/features/etherpad/actions';
+import { getSharedDocumentUrl } from '../../../react/features/etherpad/functions';
 import { getToolboxHeight } from '../../../react/features/toolbox/functions.web';
 import Filmstrip from '../videolayout/Filmstrip';
 import LargeContainer from '../videolayout/LargeContainer';
 import VideoLayout from '../videolayout/VideoLayout';
 
-/**
- *
- */
-function bubbleIframeMouseMove(iframe) {
-    const existingOnMouseMove = iframe.contentWindow.onmousemove;
-
-    iframe.contentWindow.onmousemove = function(e) {
-        if (existingOnMouseMove) {
-            existingOnMouseMove(e);
-        }
-        const evt = document.createEvent('MouseEvents');
-        const boundingClientRect = iframe.getBoundingClientRect();
-
-        evt.initMouseEvent(
-            'mousemove',
-            true, // bubbles
-            false, // not cancelable
-            window,
-            e.detail,
-            e.screenX,
-            e.screenY,
-            e.clientX + boundingClientRect.left,
-            e.clientY + boundingClientRect.top,
-            e.ctrlKey,
-            e.altKey,
-            e.shiftKey,
-            e.metaKey,
-            e.button,
-            null // no related element
-        );
-        iframe.dispatchEvent(evt);
-    };
-}
 
 /**
  * Default Etherpad frame width.
@@ -66,33 +36,13 @@ class Etherpad extends LargeContainer {
 
         iframe.id = 'etherpadIFrame';
         iframe.src = url;
-        iframe.frameBorder = 0;
+        iframe.style.border = 0;
         iframe.scrolling = 'no';
         iframe.width = DEFAULT_WIDTH;
         iframe.height = DEFAULT_HEIGHT;
         iframe.setAttribute('style', 'visibility: hidden;');
 
         this.container.appendChild(iframe);
-
-        iframe.onload = function() {
-            // eslint-disable-next-line no-self-assign
-            document.domain = document.domain;
-            bubbleIframeMouseMove(iframe);
-
-            setTimeout(() => {
-                const doc = iframe.contentDocument;
-
-                // the iframes inside of the etherpad are
-                // not yet loaded when the etherpad iframe is loaded
-                const outer = doc.getElementsByName('ace_outer')[0];
-
-                bubbleIframeMouseMove(outer);
-
-                const inner = doc.getElementsByName('ace_inner')[0];
-
-                bubbleIframeMouseMove(inner);
-            }, 2000);
-        };
 
         this.iframe = iframe;
     }
@@ -188,8 +138,7 @@ export default class EtherpadManager {
     /**
      *
      */
-    constructor(eventEmitter) {
-        this.eventEmitter = eventEmitter;
+    constructor() {
         this.etherpad = null;
     }
 
@@ -208,14 +157,51 @@ export default class EtherpadManager {
     }
 
     /**
-     * Create new Etherpad frame.
+     * Ensure a shared document is available before showing the frame.
+     *
+     * @returns {boolean} Whether the frame can be shown.
      */
     openEtherpad() {
-        this.etherpad = new Etherpad(getSharedDocumentUrl(APP.store.getState));
+        const url = getSharedDocumentUrl(APP.store.getState);
+
+        if (!url) {
+            return false;
+        }
+
+        if (this.isOpen) {
+            return true;
+        }
+
+        this.etherpad = new Etherpad(url);
         VideoLayout.addLargeVideoContainer(
             ETHERPAD_CONTAINER_TYPE,
             this.etherpad
         );
+
+        return true;
+    }
+
+    /**
+     * Removes the Etherpad frame, so that the next open builds a new one with
+     * the shared document URL of the current conference.
+     *
+     * @returns {void}
+     */
+    dispose() {
+        const { etherpad } = this;
+
+        if (!etherpad) {
+            return;
+        }
+
+        this.etherpad = null;
+
+        const hidden = this.isVisible()
+            ? VideoLayout.showLargeVideoContainer(ETHERPAD_CONTAINER_TYPE, false)
+            : Promise.resolve();
+
+        VideoLayout.removeLargeVideoContainer(ETHERPAD_CONTAINER_TYPE);
+        hidden.catch(() => undefined).then(() => etherpad.iframe.remove());
     }
 
     /**
@@ -223,11 +209,11 @@ export default class EtherpadManager {
      * Open new Etherpad frame if there is no Etherpad frame yet.
      */
     toggleEtherpad() {
-        if (!this.isOpen) {
-            this.openEtherpad();
-        }
-
         const isVisible = this.isVisible();
+
+        if (!isVisible && !this.openEtherpad()) {
+            return;
+        }
 
         VideoLayout.showLargeVideoContainer(
             ETHERPAD_CONTAINER_TYPE, !isVisible);
